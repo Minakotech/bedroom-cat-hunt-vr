@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Bedroom Cat Hunt VR</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin:0; padding:0; overflow:hidden; width:100%; height:100%; background:#111; font-family:Arial, sans-serif; }
+  #overlay {
+    position:absolute; top:0; left:0; width:100%; padding:16px; box-sizing:border-box;
+    color:#fff; text-align:center; pointer-events:none; z-index:5;
+    text-shadow: 0 2px 6px rgba(0,0,0,0.8);
+  }
+  #status { font-size:20px; font-weight:bold; }
+  #hint { font-size:14px; opacity:0.85; margin-top:6px; }
+  #startBtn {
+    position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+    padding:16px 32px; font-size:20px; border-radius:10px; border:none;
+    background:#F47920; color:white; cursor:pointer; z-index:10;
+  }
+  #vrUnsupported {
+    position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+    color:#fff; text-align:center; max-width:80%; z-index:10; display:none;
+  }
+</style>
+</head>
+<body>
+<div id="overlay">
+  <div id="status">Cats found: 0 / 2</div>
+  <div id="hint">Move your controller/hand near the TV and the curtains to search. Listen for meows!</div>
+</div>
+<button id="startBtn">Enter VR — Find the Cats</button>
+<div id="vrUnsupported">WebXR not available on this device/browser. Try opening this on a Meta Quest browser.</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+
+// ---------- basic setup ----------
+let scene, camera, renderer;
+let controllers = [], controllerGrips = [];
+let raycastHands = []; // hand joint positions if available
+
+const statusEl = document.getElementById('status');
+const hintEl = document.getElementById('hint');
+const startBtn = document.getElementById('startBtn');
+const unsupportedEl = document.getElementById('vrUnsupported');
+
+let foundCount = 0;
+const TOTAL_CATS = 2;
+
+init();
+
+function init() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xf2efe9);
+
+  camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.05, 50);
+  camera.position.set(0, 1.6, 2.5);
+
+  renderer = new THREE.WebGLRenderer({ antialias:true });
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.xr.enabled = true;
+  renderer.shadowMap.enabled = true;
+  document.body.appendChild(renderer.domElement);
+
+  // lighting
+  const hemi = new THREE.HemisphereLight(0xffffff, 0xddddee, 0.9);
+  scene.add(hemi);
+  const dir = new THREE.DirectionalLight(0xfff6e8, 1.0);
+  dir.position.set(2, 4, 1);
+  dir.castShadow = true;
+  dir.shadow.mapSize.set(1024,1024);
+  scene.add(dir);
+  const window_light = new THREE.PointLight(0xffffff, 0.6, 10);
+  window_light.position.set(-1.5, 1.8, -3);
+  scene.add(window_light);
+
+  buildRoom();
+  buildHidingSpots();
+
+  // VR button check
+  if ('xr' in navigator) {
+    navigator.xr.isSessionSupported('immersive-vr').then((supported) => {
+      if (supported) {
+        const vrBtn = VRButton.createButton(renderer);
+        vrBtn.style.zIndex = 10;
+        document.body.appendChild(vrBtn);
+        startBtn.style.display = 'none';
+        vrBtn.addEventListener('click', startGame);
+      } else {
+        unsupportedEl.style.display = 'block';
+        startBtn.style.display = 'none';
+      }
+    });
+  } else {
+    unsupportedEl.style.display = 'block';
+    startBtn.style.display = 'none';
+  }
+  startBtn.addEventListener('click', () => {
+    // fallback desktop preview - no VR
+    startGame();
+  });
+
+  setupControllers();
+
+  window.addEventListener('resize', onResize);
+  renderer.setAnimationLoop(animate);
+}
+
+function onResize() {
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+// ---------- room geometry, styled after the uploaded bedroom panoramas ----------
+let bedTopY = 0.62;
+let bedZone; // bounding box for drop completion
+let tvMesh, curtainGroupRight, curtainGroupLeft;
+
+function buildRoom() {
+  const roomW = 6, roomD = 5, roomH = 2.8;
+
+  const floorMat = new THREE.MeshStandardMaterial({ color:0xc9a876, roughness:0.8 });
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(roomW, roomD), floorMat);
+  floor.rotation.x = -Math.PI/2;
+  floor.receiveShadow = true;
+  scene.add(floor);
+
+  const wallMat = new THREE.MeshStandardMaterial({ color:0xf4f1ec, roughness:0.95 });
+  const ceilMat = new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.95 });
+
+  const backWall = new THREE.Mesh(new THREE.PlaneGeometry(roomW, roomH), wallMat);
+  backWall.position.set(0, roomH/2, -roomD/2);
+  scene.add(backWall);
+
+  const leftWall = new THREE.Mesh(new THREE.PlaneGeometry(roomD, roomH), wallMat);
+  leftWall.position.set(-roomW/2, roomH/2, 0);
+  leftWall.rotation.y = Math.PI/2;
+  scene.add(leftWall);
+
+  const rightWallMat = new THREE.MeshStandardMaterial({ color:0x8d8e92, roughness:0.9 }); // grey accent wall like headboard wall
+  const rightWall = new THREE.Mesh(new THREE.PlaneGeometry(roomD, roomH), rightWallMat);
+  rightWall.position.set(roomW/2, roomH/2, 0);
+  rightWall.rotation.y = -Math.PI/2;
+  scene.add(rightWall);
+
+  const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(roomW, roomD), ceilMat);
+  ceiling.position.set(0, roomH, 0);
+  ceiling.rotation.x = Math.PI/2;
+  scene.add(ceiling);
+
+  // --- TV stand + TV (left side of room, like photo 1) ---
+  const standMat = new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.6 });
+  const stand = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.42, 0.4), standMat);
+  stand.position.set(-2.4, 0.21, -2.2);
+  stand.castShadow = true; stand.receiveShadow = true;
+  scene.add(stand);
+
+  const tvMat = new THREE.MeshStandardMaterial({ color:0x111111, roughness:0.3, metalness:0.4 });
+  tvMesh = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.6, 0.06), tvMat);
+  tvMesh.position.set(-2.4, 0.42 + 0.3, -2.32);
+  tvMesh.castShadow = true;
+  scene.add(tvMesh);
+
+  // --- Big window with sheer + grey curtains (center-right, like photo) ---
+  const curtainMat = new THREE.MeshStandardMaterial({ color:0xfafafa, roughness:1, side:THREE.DoubleSide, transparent:true, opacity:0.95 });
+  const curtainSideMat = new THREE.MeshStandardMaterial({ color:0x9a9a9d, roughness:1, side:THREE.DoubleSide });
+
+  // sheer center panels
+  for (let i=-1; i<=1; i+=2) {
+    const sheer = new THREE.Mesh(new THREE.PlaneGeometry(1.0, 2.2, 1, 8), curtainMat);
+    sheer.position.set(i*0.55, 1.3, -2.47);
+    scene.add(sheer);
+  }
+
+  // grey side drapes (tied back) - cat hides behind the right one
+  curtainGroupRight = new THREE.Group();
+  const drapeRight = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 2.2, 1, 8), curtainSideMat);
+  drapeRight.position.set(1.55, 1.3, -2.4);
+  drapeRight.rotation.y = -0.15;
+  curtainGroupRight.add(drapeRight);
+  scene.add(curtainGroupRight);
+
+  curtainGroupLeft = new THREE.Group();
+  const drapeLeft = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 2.2, 1, 8), curtainSideMat);
+  drapeLeft.position.set(-1.55, 1.3, -2.4);
+  drapeLeft.rotation.y = 0.15;
+  curtainGroupLeft.add(drapeLeft);
+  scene.add(curtainGroupLeft);
+
+  // bright window glow behind curtains
+  const glowMat = new THREE.MeshBasicMaterial({ color:0xfff8e8 });
+  const glow = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 2.3), glowMat);
+  glow.position.set(0, 1.3, -2.55);
+  scene.add(glow);
+
+  // --- Bed (right side of room) ---
+  const bedFrameMat = new THREE.MeshStandardMaterial({ color:0xc9b59a, roughness:0.8 });
+  const bedBase = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.5, 2.0), bedFrameMat);
+  bedBase.position.set(2.1, 0.25, -0.5);
+  bedBase.castShadow = true; bedBase.receiveShadow = true;
+  scene.add(bedBase);
+
+  const mattressMat = new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.9 });
+  const mattress = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.25, 1.9), mattressMat);
+  mattress.position.set(2.1, 0.5 + 0.125, -0.5);
+  mattress.castShadow = true; mattress.receiveShadow = true;
+  scene.add(mattress);
+
+  const headboardMat = new THREE.MeshStandardMaterial({ color:0xcabfa0, roughness:0.9 });
+  const headboard = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.9, 0.15), headboardMat);
+  headboard.position.set(2.1, 0.9, -1.5+0.05);
+  scene.add(headboard);
+
+  bedTopY = 0.5 + 0.25;
+  bedZone = new THREE.Box3(
+    new THREE.Vector3(2.1-0.85, bedTopY-0.05, -0.5-0.95),
+    new THREE.Vector3(2.1+0.85, bedTopY+0.6, -0.5+0.95)
+  );
+
+  // AC unit detail
+  const acMat = new THREE.MeshStandardMaterial({ color:0xeeeeee, roughness:0.5 });
+  const ac = new THREE.Mesh(new THREE.BoxGeometry(0.9,0.25,0.2), acMat);
+  ac.position.set(0.4, 2.3, -2.4);
+  scene.add(ac);
+}
+
+// ---------- hiding spots with cats ----------
+let cats = []; // {mesh, found, carried, hideAnchor, audio, name}
+
+function buildHidingSpots() {
+  cats.push(makeCat(0xd98e3f, -2.4, 0.45, -2.05, "Behind the TV")); // orange tabby behind TV
+  cats.push(makeCat(0xffffff, 1.4, 0.05, -2.15, "Behind the curtain")); // white tabby behind curtain
+  cats[0].patternColor = 0xffffff; // orange-and-white
+  cats[1].patternColor = 0xd98e3f;
+}
+
+function makeCat(baseColor, x, y, z, locationLabel) {
+  const group = new THREE.Group();
+
+  const bodyMat = new THREE.MeshStandardMaterial({ color:baseColor, roughness:0.9 });
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.09, 0.18, 4, 8), bodyMat);
+  body.rotation.z = Math.PI/2;
+  body.castShadow = true;
+  group.add(body);
+
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.08, 12, 12), bodyMat);
+  head.position.set(0.16, 0.03, 0);
+  head.castShadow = true;
+  group.add(head);
+
+  // ears
+  const earMat = bodyMat;
+  const earGeo = new THREE.ConeGeometry(0.025, 0.05, 8);
+  const earL = new THREE.Mesh(earGeo, earMat);
+  earL.position.set(0.18, 0.09, 0.045);
+  group.add(earL);
+  const earR = new THREE.Mesh(earGeo, earMat);
+  earR.position.set(0.18, 0.09, -0.045);
+  group.add(earR);
+
+  // tail (munchkin short legs, fluffy tail)
+  const tailMat = bodyMat;
+  const tail = new THREE.Mesh(new THREE.CapsuleGeometry(0.025, 0.16, 4, 8), tailMat);
+  tail.position.set(-0.2, 0.08, 0);
+  tail.rotation.z = Math.PI/3;
+  group.add(tail);
+
+  // short munchkin legs
+  const legMat = new THREE.MeshStandardMaterial({ color:baseColor, roughness:0.9 });
+  for (let lx of [0.08, -0.08]) {
+    for (let lz of [0.06, -0.06]) {
+      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.06, 8), legMat);
+      leg.position.set(lx, -0.08, lz);
+      group.add(leg);
+    }
+  }
+
+  group.position.set(x, y, z);
+  group.visible = false; // hidden until revealed
+  scene.add(group);
+
+  return {
+    mesh: group,
+    found: false,
+    revealed: false,
+    carried: false,
+    homePos: new THREE.Vector3(x,y,z),
+    label: locationLabel,
+    lastMeow: 0
+  };
+}
+
+// ---------- audio: simple procedural meow (no copyrighted samples) ----------
+let audioCtx;
+function ensureAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+}
+function playMeow() {
+  ensureAudio();
+  const t0 = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'sawtooth';
+  osc.frequency.setValueAtTime(420, t0);
+  osc.frequency.exponentialRampToValueAtTime(650, t0 + 0.12);
+  osc.frequency.exponentialRampToValueAtTime(300, t0 + 0.35);
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(0.25, t0 + 0.05);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.4);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(t0);
+  osc.stop(t0 + 0.45);
+}
+function playChime() {
+  ensureAudio();
+  const t0 = audioCtx.currentTime;
+  [660, 880, 1320].forEach((f, i) => {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = f;
+    gain.gain.setValueAtTime(0.0001, t0 + i*0.08);
+    gain.gain.exponentialRampToValueAtTime(0.2, t0 + i*0.08 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + i*0.08 + 0.3);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(t0 + i*0.08);
+    osc.stop(t0 + i*0.08 + 0.32);
+  });
+}
+
+// ---------- controllers / hand interaction ----------
+let heldCat = null;
+
+function setupControllers() {
+  const controllerModelFactory = new XRControllerModelFactory();
+
+  for (let i = 0; i < 2; i++) {
+    const controller = renderer.xr.getController(i);
+    controller.addEventListener('selectstart', () => onGrab(i));
+    controller.addEventListener('selectend', () => onRelease(i));
+    scene.add(controller);
+    controllers.push(controller);
+
+    const grip = renderer.xr.getControllerGrip(i);
+    grip.add(controllerModelFactory.createControllerModel(grip));
+    scene.add(grip);
+    controllerGrips.push(grip);
+
+    // small glowing tip sphere so player sees hand position even without controller model
+    const tip = new THREE.Mesh(
+      new THREE.SphereGeometry(0.02, 8, 8),
+      new THREE.MeshBasicMaterial({ color:0xF47920 })
+    );
+    controller.add(tip);
+  }
+}
+
+function onGrab(idx) {
+  const controller = controllers[idx];
+  const pos = new THREE.Vector3();
+  controller.getWorldPosition(pos);
+
+  for (const cat of cats) {
+    if (cat.found || !cat.revealed || cat.carried) continue;
+    const catPos = new THREE.Vector3();
+    cat.mesh.getWorldPosition(catPos);
+    if (pos.distanceTo(catPos) < 0.35) {
+      cat.carried = true;
+      heldCat = { cat, controller };
+      hintEl.textContent = `You picked up the cat! Carry it to the bed and let go.`;
+      break;
+    }
+  }
+}
+
+function onRelease(idx) {
+  if (heldCat && heldCat.controller === controllers[idx]) {
+    const { cat } = heldCat;
+    const worldPos = new THREE.Vector3();
+    cat.mesh.getWorldPosition(worldPos);
+
+    if (bedZone.containsPoint(worldPos) || worldPos.distanceTo(new THREE.Vector3(2.1, bedTopY, -0.5)) < 1.1) {
+      // success - place on bed
+      scene.attach(cat.mesh);
+      cat.mesh.position.set(2.1 + (foundCount===0?-0.3:0.3), bedTopY + 0.06, -0.5);
+      cat.found = true;
+      cat.carried = false;
+      heldCat = null;
+      foundCount++;
+      playChime();
+      statusEl.textContent = `Cats found: ${foundCount} / ${TOTAL_CATS}`;
+      if (foundCount >= TOTAL_CATS) {
+        hintEl.textContent = `Mission complete! Both cats are safe on the bed. 🐾`;
+      } else {
+        hintEl.textContent = `Great job! Now find the other cat.`;
+      }
+    } else {
+      // dropped elsewhere - send back to hiding spot
+      scene.attach(cat.mesh);
+      cat.mesh.position.copy(cat.homePos);
+      cat.carried = false;
+      cat.revealed = false;
+      cat.mesh.visible = false;
+      heldCat = null;
+      hintEl.textContent = `The cat got away! Search near the TV and curtain again.`;
+    }
+  }
+}
+
+// ---------- game start ----------
+let gameStarted = false;
+function startGame() {
+  if (gameStarted) return;
+  gameStarted = true;
+  ensureAudio();
+  statusEl.textContent = `Cats found: 0 / ${TOTAL_CATS}`;
+  hintEl.textContent = `Move your controller near the TV and the curtains to search. Listen for meows!`;
+}
+
+// ---------- proximity search logic + animation loop ----------
+const REVEAL_DIST = 0.5;
+const MEOW_INTERVAL = 1.6; // seconds between hint meows while searching nearby
+
+function updateProximity() {
+  const now = performance.now()/1000;
+
+  const handPositions = [];
+  for (const c of controllers) {
+    const p = new THREE.Vector3();
+    c.getWorldPosition(p);
+    handPositions.push(p);
+  }
+
+  for (const cat of cats) {
+    if (cat.found || cat.carried) continue;
+
+    let minDist = Infinity;
+    for (const p of handPositions) {
+      const d = p.distanceTo(cat.homePos);
+      if (d < minDist) minDist = d;
+    }
+
+    if (minDist < REVEAL_DIST) {
+      if (!cat.revealed) {
+        cat.revealed = true;
+        cat.mesh.visible = true;
+        cat.mesh.position.copy(cat.homePos);
+      }
+      if (now - cat.lastMeow > MEOW_INTERVAL) {
+        cat.lastMeow = now;
+        playMeow();
+      }
+    }
+  }
+}
+
+function updateHeldCat() {
+  if (heldCat) {
+    const { cat, controller } = heldCat;
+    const worldPos = new THREE.Vector3();
+    controller.getWorldPosition(worldPos);
+    cat.mesh.position.copy(worldPos);
+    cat.mesh.position.y -= 0.05;
+  }
+}
+
+function animate() {
+  if (gameStarted) {
+    updateProximity();
+    updateHeldCat();
+  }
+  renderer.render(scene, camera);
+}
+</script>
+</body>
+</html>
